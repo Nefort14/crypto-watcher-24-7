@@ -17,20 +17,29 @@ from psycopg.rows import dict_row
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("crypto-watcher")
 
-URL = "wss://stream.binance.com:9443/stream?streams=btcusdt@ticker/ethusdt@ticker"
+SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"]
+
+STREAMS = "/".join(symbol.lower() + "@ticker" for symbol in SYMBOLS)
+URL = "wss://stream.binance.com:9443/stream?streams=" + STREAMS
+
 DATABASE_URL = os.getenv("DATABASE_URL")
 
 prices = {
-    "BTCUSDT": {"price": None, "change_24h_pct": None, "updated_at": None},
-    "ETHUSDT": {"price": None, "change_24h_pct": None, "updated_at": None},
+    symbol: {
+        "price": None,
+        "change_24h_pct": None,
+        "updated_at": None,
+    }
+    for symbol in SYMBOLS
 }
 
 history = {
-    "BTCUSDT": deque(maxlen=43200),
-    "ETHUSDT": deque(maxlen=43200),
+    symbol: deque(maxlen=43200)
+    for symbol in SYMBOLS
 }
 
-last_saved = {"BTCUSDT": 0, "ETHUSDT": 0}
+last_saved = {symbol: 0 for symbol in SYMBOLS}
+
 status = {
     "connected": False,
     "last_error": None,
@@ -225,7 +234,10 @@ async def get_history(symbol: str, period: str = "24h"):
     symbol = symbol.upper()
 
     if symbol not in history:
-        return JSONResponse({"error": "Unknown symbol"}, status_code=404)
+        return JSONResponse(
+            {"error": "Unknown symbol"},
+            status_code=404,
+        )
 
     periods = {
         "1h": 3600,
@@ -235,7 +247,10 @@ async def get_history(symbol: str, period: str = "24h"):
     }
 
     if period not in periods:
-        return JSONResponse({"error": "Invalid period"}, status_code=400)
+        return JSONResponse(
+            {"error": "Invalid period"},
+            status_code=400,
+        )
 
     cutoff = datetime.now(timezone.utc).timestamp() - periods[period]
 
@@ -250,164 +265,232 @@ async def get_history(symbol: str, period: str = "24h"):
         "points": points,
     }
 
+
 @app.get("/", response_class=HTMLResponse)
 async def home():
     return """
-    <!DOCTYPE html>
-    <html>
-    <head>
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Crypto Watcher</title>
-    <style>
-    body {
-      background:#10151d; color:white; font-family:Arial;
-      max-width:850px; margin:30px auto; padding:15px;
-    }
-    .card {
-      background:#1b2633; padding:20px; margin:15px 0;
-      border-radius:12px;
-    }
-    .price { font-size:30px; font-weight:bold; }
-    canvas { width:100%; height:220px; display:block; }
-    .muted { color:#9eacbd; font-size:13px; }
-    </style>
-    </head>
-    <body>
-    <h1>Crypto Watcher</h1>
-    <p id="status">Connecting...</p>
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crypto Watcher</title>
+<style>
+body {
+    background: #10151d;
+    color: white;
+    font-family: Arial, sans-serif;
+    max-width: 1000px;
+    margin: 25px auto;
+    padding: 15px;
+}
+.card {
+    background: #1b2633;
+    padding: 20px;
+    margin: 15px 0;
+    border-radius: 12px;
+}
+.price {
+    font-size: 30px;
+    font-weight: bold;
+}
+canvas {
+    width: 100%;
+    height: 220px;
+    display: block;
+}
+.muted {
+    color: #9eacbd;
+    font-size: 13px;
+}
+button {
+    background: #26394d;
+    color: white;
+    border: 1px solid #52657a;
+    border-radius: 6px;
+    padding: 8px 12px;
+    margin: 3px;
+    cursor: pointer;
+}
+button.active {
+    background: #1676b8;
+}
+</style>
+</head>
+<body>
 
-    <div class="card">
-      <h2>Bitcoin (BTC)</h2>
-      <div id="btc" class="price">Loading...</div>
-      <p id="btcp"></p>
-      <h3>BTC Price History</h3>
-      <div>
-  <button onclick="setPeriod('1h')">1 час</button>
-  <button onclick="setPeriod('24h')">24 часа</button>
-  <button onclick="setPeriod('7d')">7 дней</button>
-  <button onclick="setPeriod('30d')">30 дней</button>
-</div>
-      <canvas id="btcChart"></canvas>
-      <p class="muted" id="btcInfo">Loading history...</p>
-    </div>
+<h1>Crypto Watcher</h1>
+<p id="status">Connecting...</p>
 
-    <div class="card">
-      <h2>Ethereum (ETH)</h2>
-      <div id="eth" class="price">Loading...</div>
-      <p id="ethp"></p>
-      <h3>ETH Price History</h3>
-      <div>
-  <button onclick="setPeriod('1h')">1 час</button>
-  <button onclick="setPeriod('24h')">24 часа</button>
-  <button onclick="setPeriod('7d')">7 дней</button>
-  <button onclick="setPeriod('30d')">30 дней</button>
-</div>
-      <canvas id="ethChart"></canvas>
-      <p class="muted" id="ethInfo">Loading history...</p>
-    </div>
+<div id="coins"></div>
 
-    <p class="muted">Public market data. No trading.</p>
+<p class="muted">
+Public market data. No trading.
+</p>
 
-    <script>
-    function drawChart(canvasId, infoId, points) {
-      const canvas = document.getElementById(canvasId);
-      const ctx = canvas.getContext('2d');
-      const width = canvas.clientWidth;
-      const height = 220;
-      const ratio = window.devicePixelRatio || 1;
+<script>
+const SYMBOLS = [
+    {symbol: 'BTCUSDT', name: 'Bitcoin', id: 'btc'},
+    {symbol: 'ETHUSDT', name: 'Ethereum', id: 'eth'},
+    {symbol: 'SOLUSDT', name: 'Solana', id: 'sol'},
+    {symbol: 'BNBUSDT', name: 'BNB', id: 'bnb'},
+    {symbol: 'XRPUSDT', name: 'XRP', id: 'xrp'}
+];
 
-      canvas.width = width * ratio;
-      canvas.height = height * ratio;
-      ctx.scale(ratio, ratio);
-      ctx.clearRect(0, 0, width, height);
-
-      if (!points || points.length < 2) {
-        ctx.fillStyle = '#9eacbd';
-        ctx.fillText('Waiting for more data...', 10, 30);
-        document.getElementById(infoId).textContent =
-          'Points collected: ' + (points ? points.length : 0);
-        return;
-      }
-
-      const values = points.map(p => p.price);
-      const min = Math.min(...values);
-      const max = Math.max(...values);
-      const range = max - min || 1;
-      const pad = 12;
-
-      ctx.strokeStyle = '#52657a';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(0, height - 20);
-      ctx.lineTo(width, height - 20);
-      ctx.stroke();
-
-      ctx.strokeStyle = '#42b8ff';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-
-      values.forEach((value, i) => {
-        const x = pad + i / (values.length - 1) * (width - 2 * pad);
-        const y = 10 + (max - value) / range * (height - 40);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
-
-      ctx.stroke();
-
-      ctx.fillStyle = '#9eacbd';
-      ctx.font = '11px Arial';
-      ctx.fillText('High: ' + max.toLocaleString('en-US'), 8, 12);
-      ctx.fillText('Low: ' + min.toLocaleString('en-US'), 8, height - 5);
-
-      document.getElementById(infoId).textContent =
-        'Collected points: ' + points.length;
-    }
 let selectedPeriod = '24h';
 
+const coinsContainer = document.getElementById('coins');
+
+coinsContainer.innerHTML = SYMBOLS.map(coin => `
+    <div class="card">
+        <h2>${coin.name}</h2>
+        <div id="${coin.id}" class="price">Loading...</div>
+        <p id="${coin.id}p"></p>
+        <h3>${coin.name} Price History</h3>
+
+        <div>
+            <button onclick="setPeriod('1h')">1 час</button>
+            <button onclick="setPeriod('24h')">24 часа</button>
+            <button onclick="setPeriod('7d')">7 дней</button>
+            <button onclick="setPeriod('30d')">30 дней</button>
+        </div>
+
+        <canvas id="${coin.id}Chart"></canvas>
+        <p class="muted" id="${coin.id}Info">Loading history...</p>
+    </div>
+`).join('');
+
+
 function setPeriod(period) {
-  selectedPeriod = period;
-  update();
+    selectedPeriod = period;
+
+    document.querySelectorAll('.card').forEach(card => {
+        card.querySelectorAll('button').forEach(button => {
+            button.classList.toggle(
+                'active',
+                button.textContent === {
+                    '1h': '1 час',
+                    '24h': '24 часа',
+                    '7d': '7 дней',
+                    '30d': '30 дней'
+                }[period]
+            );
+        });
+    });
+
+    update();
 }
-    async function update() {
-      try {
+
+
+function drawChart(canvasId, infoId, points) {
+    const canvas = document.getElementById(canvasId);
+    const ctx = canvas.getContext('2d');
+    const width = canvas.clientWidth;
+    const height = 220;
+    const ratio = window.devicePixelRatio || 1;
+
+    canvas.width = width * ratio;
+    canvas.height = height * ratio;
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+
+    if (!points || points.length < 2) {
+        ctx.fillStyle = '#9eacbd';
+        ctx.fillText('Waiting for more data...', 10, 30);
+
+        document.getElementById(infoId).textContent =
+            'Collected points: ' + (points ? points.length : 0);
+
+        return;
+    }
+
+    const values = points.map(p => p.price);
+    const min = Math.min(...values);
+    const max = Math.max(...values);
+    const range = max - min || 1;
+    const pad = 12;
+
+    ctx.strokeStyle = '#52657a';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, height - 20);
+    ctx.lineTo(width, height - 20);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#42b8ff';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+
+    values.forEach((value, i) => {
+        const x = pad + i / (values.length - 1) * (width - 2 * pad);
+        const y = 10 + (max - value) / range * (height - 40);
+
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+    });
+
+    ctx.stroke();
+
+    ctx.fillStyle = '#9eacbd';
+    ctx.font = '11px Arial';
+    ctx.fillText('High: ' + max.toLocaleString('en-US'), 8, 12);
+    ctx.fillText('Low: ' + min.toLocaleString('en-US'), 8, height - 5);
+
+    document.getElementById(infoId).textContent =
+        'Collected points: ' + points.length;
+}
+
+
+async function update() {
+    try {
         const response = await fetch('/api/prices');
         const data = await response.json();
 
         document.getElementById('status').textContent =
-          data.stream.connected
-            ? (data.stream.db_connected ? 'Connected to Binance | Neon saved' : 'Connected to Binance')
-            : 'Reconnecting';
+            data.stream.connected
+                ? (data.stream.db_connected
+                    ? 'Connected to Binance | Neon saved'
+                    : 'Connected to Binance')
+                : 'Reconnecting';
 
-        for (const [symbol, id] of [
-          ['BTCUSDT', 'btc'], ['ETHUSDT', 'eth']
-        ]) {
-          const p = data.prices[symbol];
-          document.getElementById(id).textContent =
-            p.price === null ? 'Waiting...' :
-            Number(p.price).toLocaleString('en-US',
-              {style:'currency',currency:'USD'});
+        for (const coin of SYMBOLS) {
+            const p = data.prices[coin.symbol];
 
-          document.getElementById(id+'p').textContent =
-            p.change_24h_pct === null ? '' :
-            p.change_24h_pct.toFixed(2) + '% in 24h';
+            document.getElementById(coin.id).textContent =
+                p.price === null
+                    ? 'Waiting...'
+                    : Number(p.price).toLocaleString('en-US', {
+                        style: 'currency',
+                        currency: 'USD'
+                    });
+
+            document.getElementById(coin.id + 'p').textContent =
+                p.change_24h_pct === null
+                    ? ''
+                    : p.change_24h_pct.toFixed(2) + '% in 24h';
+
+            const result = await fetch(
+                `/api/history/${coin.symbol}?period=${selectedPeriod}`
+            );
+
+            const chartData = await result.json();
+
+            drawChart(
+                coin.id + 'Chart',
+                coin.id + 'Info',
+                chartData.points
+            );
         }
 
-        const btc = await fetch(`/api/history/BTCUSDT?period=${selectedPeriod}`).then(r => r.json());
-        const eth = await fetch(`/api/history/ETHUSDT?period=${selectedPeriod}`).then(r => r.json());
-
-        drawChart('btcChart', 'btcInfo', btc.points);
-        drawChart('ethChart', 'ethInfo', eth.points);
-
-      } catch (e) {
-        document.getElementById('status').textContent = 'API unavailable';
-      }
+    } catch (error) {
+        document.getElementById('status').textContent =
+            'API unavailable';
     }
+}
 
-    update();
-    setInterval(update, 5000);
-    window.addEventListener('resize', update);
-    </script>
-    </body>
-    </html>
-    """
+setPeriod('24h');
+setInterval(update, 5000);
+window.addEventListener('resize', update);
+</script>
+</body>
+</html>
+"""
