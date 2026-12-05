@@ -18,26 +18,17 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("crypto-watcher")
 
 SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"]
-
 STREAMS = "/".join(symbol.lower() + "@ticker" for symbol in SYMBOLS)
 URL = "wss://stream.binance.com:9443/stream?streams=" + STREAMS
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 
 prices = {
-    symbol: {
-        "price": None,
-        "change_24h_pct": None,
-        "updated_at": None,
-    }
+    symbol: {"price": None, "change_24h_pct": None, "updated_at": None}
     for symbol in SYMBOLS
 }
 
-history = {
-    symbol: deque(maxlen=43200)
-    for symbol in SYMBOLS
-}
-
+history = {symbol: deque(maxlen=43200) for symbol in SYMBOLS}
 last_saved = {symbol: 0 for symbol in SYMBOLS}
 
 status = {
@@ -50,6 +41,43 @@ status = {
 stop = asyncio.Event()
 db_conn = None
 db_lock = asyncio.Lock()
+
+
+def calculate_rsi(points, period=14):
+    if len(points) < period + 1:
+        return None
+
+    values = [float(p["price"]) for p in points]
+    changes = [
+        values[i] - values[i - 1]
+        for i in range(1, len(values))
+    ]
+
+    gains = [max(change, 0) for change in changes]
+    losses = [max(-change, 0) for change in changes]
+
+    avg_gain = sum(gains[-period:]) / period
+    avg_loss = sum(losses[-period:]) / period
+
+    for i in range(len(changes) - period):
+        avg_gain = (avg_gain * (period - 1) + gains[period + i]) / period
+        avg_loss = (avg_loss * (period - 1) + losses[period + i]) / period
+
+    if avg_loss == 0:
+        return 100.0 if avg_gain > 0 else 50.0
+
+    rs = avg_gain / avg_loss
+    return round(100 - (100 / (1 + rs)), 2)
+
+
+def rsi_label(value):
+    if value is None:
+        return "Недостаточно данных"
+    if value < 30:
+        return "Ниже 30 — низкая зона"
+    if value > 70:
+        return "Выше 70 — высокая зона"
+    return "Средняя зона"
 
 
 async def save_price(symbol, timestamp, price):
@@ -91,7 +119,6 @@ async def load_history():
                 (symbol,),
             )
             rows = await cursor.fetchall()
-
             history[symbol].clear()
 
             for row in reversed(rows):
@@ -184,7 +211,6 @@ async def lifespan(app):
             )
             """
         )
-
         await cursor.execute(
             """
             CREATE INDEX IF NOT EXISTS price_history_symbol_time
@@ -222,8 +248,18 @@ async def health():
 
 @app.get("/api/prices")
 async def get_prices():
+    result = {}
+
+    for symbol in SYMBOLS:
+        points = list(history[symbol])
+        result[symbol] = {
+            **prices[symbol],
+            "rsi": calculate_rsi(points),
+            "rsi_label": rsi_label(calculate_rsi(points)),
+        }
+
     return JSONResponse({
-        "prices": prices,
+        "prices": result,
         "stream": status,
         "source": "Binance public market data",
     })
@@ -234,10 +270,7 @@ async def get_history(symbol: str, period: str = "24h"):
     symbol = symbol.upper()
 
     if symbol not in history:
-        return JSONResponse(
-            {"error": "Unknown symbol"},
-            status_code=404,
-        )
+        return JSONResponse({"error": "Unknown symbol"}, status_code=404)
 
     periods = {
         "1h": 3600,
@@ -247,10 +280,7 @@ async def get_history(symbol: str, period: str = "24h"):
     }
 
     if period not in periods:
-        return JSONResponse(
-            {"error": "Invalid period"},
-            status_code=400,
-        )
+        return JSONResponse({"error": "Invalid period"}, status_code=400)
 
     cutoff = datetime.now(timezone.utc).timestamp() - periods[period]
 
@@ -302,6 +332,10 @@ canvas {
     color: #9eacbd;
     font-size: 13px;
 }
+.rsi {
+    font-size: 18px;
+    margin: 12px 0;
+}
 button {
     background: #26394d;
     color: white;
@@ -320,12 +354,8 @@ button.active {
 
 <h1>Crypto Watcher</h1>
 <p id="status">Connecting...</p>
-
 <div id="coins"></div>
-
-<p class="muted">
-Public market data. No trading.
-</p>
+<p class="muted">Public market data. No trading.</p>
 
 <script>
 const SYMBOLS = [
@@ -345,15 +375,17 @@ coinsContainer.innerHTML = SYMBOLS.map(coin => `
         <h2>${coin.name}</h2>
         <div id="${coin.id}" class="price">Loading...</div>
         <p id="${coin.id}p"></p>
+        <div class="rsi">
+            RSI (14): <strong id="${coin.id}rsi">--</strong>
+            <div class="muted" id="${coin.id}rsiLabel">Waiting for data...</div>
+        </div>
         <h3>${coin.name} Price History</h3>
-
         <div>
             <button onclick="setPeriod('1h')">1 час</button>
             <button onclick="setPeriod('24h')">24 часа</button>
             <button onclick="setPeriod('7d')">7 дней</button>
             <button onclick="setPeriod('30d')">30 дней</button>
         </div>
-
         <canvas id="${coin.id}Chart"></canvas>
         <p class="muted" id="${coin.id}Info">Loading history...</p>
     </div>
@@ -396,10 +428,8 @@ function drawChart(canvasId, infoId, points) {
     if (!points || points.length < 2) {
         ctx.fillStyle = '#9eacbd';
         ctx.fillText('Waiting for more data...', 10, 30);
-
         document.getElementById(infoId).textContent =
             'Collected points: ' + (points ? points.length : 0);
-
         return;
     }
 
@@ -468,6 +498,12 @@ async function update() {
                     ? ''
                     : p.change_24h_pct.toFixed(2) + '% in 24h';
 
+            document.getElementById(coin.id + 'rsi').textContent =
+                p.rsi === null ? '--' : p.rsi.toFixed(2);
+
+            document.getElementById(coin.id + 'rsiLabel').textContent =
+                p.rsi_label;
+
             const result = await fetch(
                 `/api/history/${coin.symbol}?period=${selectedPeriod}`
             );
@@ -480,10 +516,8 @@ async function update() {
                 chartData.points
             );
         }
-
     } catch (error) {
-        document.getElementById('status').textContent =
-            'API unavailable';
+        document.getElementById('status').textContent = 'API unavailable';
     }
 }
 
