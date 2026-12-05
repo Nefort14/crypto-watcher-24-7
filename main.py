@@ -281,6 +281,12 @@ async def home():
       <div id="btc" class="price">Loading...</div>
       <p id="btcp"></p>
       <h3>BTC Price History</h3>
+      <div>
+  <button onclick="setPeriod('1h')">1 час</button>
+  <button onclick="setPeriod('24h')">24 часа</button>
+  <button onclick="setPeriod('7d')">7 дней</button>
+  <button onclick="setPeriod('30d')">30 дней</button>
+</div>
       <canvas id="btcChart"></canvas>
       <p class="muted" id="btcInfo">Loading history...</p>
     </div>
@@ -290,6 +296,12 @@ async def home():
       <div id="eth" class="price">Loading...</div>
       <p id="ethp"></p>
       <h3>ETH Price History</h3>
+      <div>
+  <button onclick="setPeriod('1h')">1 час</button>
+  <button onclick="setPeriod('24h')">24 часа</button>
+  <button onclick="setPeriod('7d')">7 дней</button>
+  <button onclick="setPeriod('30d')">30 дней</button>
+</div>
       <canvas id="ethChart"></canvas>
       <p class="muted" id="ethInfo">Loading history...</p>
     </div>
@@ -351,7 +363,12 @@ async def home():
       document.getElementById(infoId).textContent =
         'Collected points: ' + points.length;
     }
+let selectedPeriod = '24h';
 
+function setPeriod(period) {
+  selectedPeriod = period;
+  update();
+}
     async function update() {
       try {
         const response = await fetch('/api/prices');
@@ -376,8 +393,8 @@ async def home():
             p.change_24h_pct.toFixed(2) + '% in 24h';
         }
 
-        const btc = await fetch('/api/history/BTCUSDT').then(r => r.json());
-        const eth = await fetch('/api/history/ETHUSDT').then(r => r.json());
+        const btc = await fetch(`/api/history/BTCUSDT?period=${selectedPeriod}`).then(r => r.json());
+        const eth = await fetch(`/api/history/ETHUSDT?period=${selectedPeriod}`).then(r => r.json());
 
         drawChart('btcChart', 'btcInfo', btc.points);
         drawChart('ethChart', 'ethInfo', eth.points);
