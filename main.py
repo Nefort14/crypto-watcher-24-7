@@ -157,6 +157,51 @@ def ema_trend(ema20, ema50):
     return "EMA 20 равна EMA 50"
 
 
+def calculate_bollinger(points, period=20, deviations=2):
+    if len(points) < period:
+        return {
+            "bb_middle": None,
+            "bb_upper": None,
+            "bb_lower": None,
+            "bb_bandwidth": None,
+            "bb_position": "Недостаточно данных (нужно минимум 20 точек)",
+        }
+
+    values = [float(p["price"]) for p in points[-period:]]
+    middle = sum(values) / period
+
+    variance = sum(
+        (value - middle) ** 2 for value in values
+    ) / period
+
+    standard_deviation = variance ** 0.5
+
+    upper = middle + deviations * standard_deviation
+    lower = middle - deviations * standard_deviation
+
+    current_price = values[-1]
+
+    bandwidth = (
+        (upper - lower) / middle * 100
+        if middle else None
+    )
+
+    if current_price > upper:
+        position = "Цена выше верхней полосы"
+    elif current_price < lower:
+        position = "Цена ниже нижней полосы"
+    else:
+        position = "Цена внутри полос"
+
+    return {
+        "bb_middle": round(middle, 8),
+        "bb_upper": round(upper, 8),
+        "bb_lower": round(lower, 8),
+        "bb_bandwidth": round(bandwidth, 4) if bandwidth is not None else None,
+        "bb_position": position,
+    }
+
+
 async def save_price(symbol, timestamp, price):
     async with db_lock:
         await db_conn.execute(
@@ -329,10 +374,12 @@ async def get_prices():
 
     for symbol in SYMBOLS:
         points = list(history[symbol])
+
         rsi = calculate_rsi(points)
         ema20 = calculate_ema(points, 20)
         ema50 = calculate_ema(points, 50)
         macd = calculate_macd(points)
+        bollinger = calculate_bollinger(points)
 
         result[symbol] = {
             **prices[symbol],
@@ -342,6 +389,7 @@ async def get_prices():
             "ema50": ema50,
             "ema_trend": ema_trend(ema20, ema50),
             **macd,
+            **bollinger,
         }
 
     return JSONResponse({
@@ -476,6 +524,15 @@ coinsContainer.innerHTML = SYMBOLS.map(coin => `
             <div>Signal Line: <strong id="${coin.id}signal">--</strong></div>
             <div>Histogram: <strong id="${coin.id}histogram">--</strong></div>
             <div class="muted" id="${coin.id}macdStatus">Waiting...</div>
+
+            <hr>
+
+            <div><strong>Bollinger Bands (20, 2)</strong></div>
+            <div>Middle: <strong id="${coin.id}bbMiddle">--</strong></div>
+            <div>Upper: <strong id="${coin.id}bbUpper">--</strong></div>
+            <div>Lower: <strong id="${coin.id}bbLower">--</strong></div>
+            <div>Bandwidth: <strong id="${coin.id}bbBandwidth">--</strong></div>
+            <div class="muted" id="${coin.id}bbPosition">Waiting...</div>
         </div>
 
         <h3>${coin.name} Price History</h3>
@@ -627,6 +684,21 @@ async function update() {
 
             document.getElementById(coin.id + 'macdStatus').textContent =
                 p.macd_status;
+
+            document.getElementById(coin.id + 'bbMiddle').textContent =
+                p.bb_middle === null ? '--' : p.bb_middle.toLocaleString('en-US');
+
+            document.getElementById(coin.id + 'bbUpper').textContent =
+                p.bb_upper === null ? '--' : p.bb_upper.toLocaleString('en-US');
+
+            document.getElementById(coin.id + 'bbLower').textContent =
+                p.bb_lower === null ? '--' : p.bb_lower.toLocaleString('en-US');
+
+            document.getElementById(coin.id + 'bbBandwidth').textContent =
+                p.bb_bandwidth === null ? '--' : p.bb_bandwidth.toFixed(4) + '%';
+
+            document.getElementById(coin.id + 'bbPosition').textContent =
+                p.bb_position;
 
             const result = await fetch(
                 `/api/history/${coin.symbol}?period=${selectedPeriod}`
