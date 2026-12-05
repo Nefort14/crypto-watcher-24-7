@@ -18,7 +18,16 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("crypto-watcher")
 
 SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"]
-STREAMS = "/".join(s.lower() + "@ticker" for s in SYMBOLS)
+
+STREAMS = "/".join(
+    stream
+    for s in SYMBOLS
+    for stream in (
+        s.lower() + "@ticker",
+        s.lower() + "@kline_1m"
+    )
+)
+
 URL = "wss://stream.binance.com:9443/stream?streams=" + STREAMS
 
 DATABASE_URL = os.getenv("DATABASE_URL")
@@ -27,7 +36,9 @@ prices = {
     s: {"price": None, "change_24h_pct": None, "updated_at": None}
     for s in SYMBOLS
 }
+
 history = {s: deque(maxlen=43200) for s in SYMBOLS}
+candle_history = {s: deque(maxlen=43200) for s in SYMBOLS}
 last_saved = {s: 0 for s in SYMBOLS}
 
 status = {
@@ -202,6 +213,77 @@ def calculate_bollinger(points, period=20, deviations=2):
     }
 
 
+def calculate_atr(candles, period=14):
+    if len(candles) < period + 1:
+        return {
+            "atr": None,
+            "atr_percent": None,
+        }
+
+    true_ranges = []
+
+    for i in range(1, len(candles)):
+        high = float(candles[i]["high"])
+        low = float(candles[i]["low"])
+        previous_close = float(candles[i - 1]["close"])
+
+        true_range = max(
+            high - low,
+            abs(high - previous_close),
+            abs(low - previous_close),
+        )
+
+        true_ranges.append(true_range)
+
+    if len(true_ranges) < period:
+        return {
+            "atr": None,
+            "atr_percent": None,
+        }
+
+    atr = sum(true_ranges[:period]) / period
+
+    for true_range in true_ranges[period:]:
+        atr = ((atr * (period - 1)) + true_range) / period
+
+    current_close = float(candles[-1]["close"])
+
+    atr_percent = (
+        atr / current_close * 100
+        if current_close else None
+    )
+
+    return {
+        "atr": round(atr, 8),
+        "atr_percent": round(atr_percent, 4) if atr_percent is not None else None,
+    }
+
+
+async def save_candle(symbol, candle):
+    async with db_lock:
+        await db_conn.execute(
+            """
+            INSERT INTO candle_history
+                (symbol, open_time, high, low, close)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (symbol, open_time) DO UPDATE SET
+                high = EXCLUDED.high,
+                low = EXCLUDED.low,
+                close = EXCLUDED.close
+            """,
+            (
+                symbol,
+                datetime.fromtimestamp(
+                    candle["open_time"] / 1000,
+                    tz=timezone.utc
+                ),
+                candle["high"],
+                candle["low"],
+                candle["close"],
+            ),
+        )
+
+
 async def save_price(symbol, timestamp, price):
     async with db_lock:
         await db_conn.execute(
@@ -240,6 +322,7 @@ async def load_history():
                 """,
                 (symbol,),
             )
+
             rows = await cursor.fetchall()
             history[symbol].clear()
 
@@ -250,14 +333,43 @@ async def load_history():
                 })
 
 
+async def load_candles():
+    async with db_lock:
+        for symbol in candle_history:
+            cursor = await db_conn.execute(
+                """
+                SELECT open_time, high, low, close
+                FROM candle_history
+                WHERE symbol = %s
+                ORDER BY open_time DESC
+                LIMIT 43200
+                """,
+                (symbol,),
+            )
+
+            rows = await cursor.fetchall()
+            candle_history[symbol].clear()
+
+            for row in reversed(rows):
+                candle_history[symbol].append({
+                    "open_time": int(row["open_time"].timestamp() * 1000),
+                    "high": float(row["high"]),
+                    "low": float(row["low"]),
+                    "close": float(row["close"]),
+                })
+
+
 async def monitor():
     delay = 2
 
     while not stop.is_set():
         try:
             async with websockets.connect(
-                URL, ping_interval=20, ping_timeout=20
+                URL,
+                ping_interval=20,
+                ping_timeout=20
             ) as ws:
+
                 status["connected"] = True
                 status["last_error"] = None
                 delay = 2
@@ -269,6 +381,42 @@ async def monitor():
                     if symbol not in prices:
                         continue
 
+                    # Обработка закрытых минутных свечей
+                    if data.get("e") == "kline":
+                        kline = data["k"]
+
+                        if kline.get("x"):
+                            candle = {
+                                "open_time": int(kline["t"]),
+                                "high": float(kline["h"]),
+                                "low": float(kline["l"]),
+                                "close": float(kline["c"]),
+                            }
+
+                            try:
+                                await save_candle(symbol, candle)
+
+                                if (
+                                    not candle_history[symbol]
+                                    or candle_history[symbol][-1]["open_time"]
+                                    != candle["open_time"]
+                                ):
+                                    candle_history[symbol].append(candle)
+                                else:
+                                    candle_history[symbol][-1] = candle
+
+                                status["db_error"] = None
+
+                            except Exception as error:
+                                status["db_error"] = str(error)[:200]
+                                log.warning(
+                                    "Candle database error: %s",
+                                    error
+                                )
+
+                        continue
+
+                    # Обработка текущей цены
                     price = float(data["c"])
                     now = datetime.now(timezone.utc)
                     updated = now.isoformat()
@@ -299,9 +447,11 @@ async def monitor():
 
         except asyncio.CancelledError:
             raise
+
         except Exception as error:
             status["last_error"] = str(error)[:200]
             log.warning("Connection error: %s", error)
+
         finally:
             status["connected"] = False
 
@@ -314,7 +464,9 @@ async def lifespan(app):
     global db_conn
 
     if not DATABASE_URL:
-        raise RuntimeError("DATABASE_URL is not configured in Render")
+        raise RuntimeError(
+            "DATABASE_URL is not configured in Render"
+        )
 
     db_conn = await psycopg.AsyncConnection.connect(
         DATABASE_URL,
@@ -333,6 +485,7 @@ async def lifespan(app):
             )
             """
         )
+
         await cursor.execute(
             """
             CREATE INDEX IF NOT EXISTS price_history_symbol_time
@@ -340,8 +493,31 @@ async def lifespan(app):
             """
         )
 
+        # Отдельная таблица для минутных свечей ATR
+        await cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS candle_history (
+                symbol TEXT NOT NULL,
+                open_time TIMESTAMPTZ NOT NULL,
+                high DOUBLE PRECISION NOT NULL,
+                low DOUBLE PRECISION NOT NULL,
+                close DOUBLE PRECISION NOT NULL,
+                PRIMARY KEY (symbol, open_time)
+            )
+            """
+        )
+
+        await cursor.execute(
+            """
+            CREATE INDEX IF NOT EXISTS candle_history_symbol_time
+            ON candle_history (symbol, open_time DESC)
+            """
+        )
+
     status["db_connected"] = True
+
     await load_history()
+    await load_candles()
 
     stop.clear()
     task = asyncio.create_task(monitor())
@@ -374,12 +550,14 @@ async def get_prices():
 
     for symbol in SYMBOLS:
         points = list(history[symbol])
+        candles = list(candle_history[symbol])
 
         rsi = calculate_rsi(points)
         ema20 = calculate_ema(points, 20)
         ema50 = calculate_ema(points, 50)
         macd = calculate_macd(points)
         bollinger = calculate_bollinger(points)
+        atr = calculate_atr(candles)
 
         result[symbol] = {
             **prices[symbol],
@@ -390,6 +568,7 @@ async def get_prices():
             "ema_trend": ema_trend(ema20, ema50),
             **macd,
             **bollinger,
+            **atr,
         }
 
     return JSONResponse({
@@ -404,7 +583,10 @@ async def get_history(symbol: str, period: str = "24h"):
     symbol = symbol.upper()
 
     if symbol not in history:
-        return JSONResponse({"error": "Unknown symbol"}, status_code=404)
+        return JSONResponse(
+            {"error": "Unknown symbol"},
+            status_code=404
+        )
 
     periods = {
         "1h": 3600,
@@ -414,16 +596,26 @@ async def get_history(symbol: str, period: str = "24h"):
     }
 
     if period not in periods:
-        return JSONResponse({"error": "Invalid period"}, status_code=400)
+        return JSONResponse(
+            {"error": "Invalid period"},
+            status_code=400
+        )
 
-    cutoff = datetime.now(timezone.utc).timestamp() - periods[period]
+    cutoff = (
+        datetime.now(timezone.utc).timestamp()
+        - periods[period]
+    )
 
     points = [
         p for p in history[symbol]
         if datetime.fromisoformat(p["time"]).timestamp() >= cutoff
     ]
 
-    return {"symbol": symbol, "period": period, "points": points}
+    return {
+        "symbol": symbol,
+        "period": period,
+        "points": points
+    }
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -533,6 +725,12 @@ coinsContainer.innerHTML = SYMBOLS.map(coin => `
             <div>Lower: <strong id="${coin.id}bbLower">--</strong></div>
             <div>Bandwidth: <strong id="${coin.id}bbBandwidth">--</strong></div>
             <div class="muted" id="${coin.id}bbPosition">Waiting...</div>
+
+            <hr>
+
+            <div><strong>ATR (14)</strong></div>
+            <div>ATR: <strong id="${coin.id}atr">--</strong></div>
+            <div>ATR %: <strong id="${coin.id}atrPercent">--</strong></div>
         </div>
 
         <h3>${coin.name} Price History</h3>
@@ -700,6 +898,14 @@ async function update() {
             document.getElementById(coin.id + 'bbPosition').textContent =
                 p.bb_position;
 
+            document.getElementById(coin.id + 'atr').textContent =
+                p.atr === null ? '--' : p.atr.toLocaleString('en-US');
+
+            document.getElementById(coin.id + 'atrPercent').textContent =
+                p.atr_percent === null
+                    ? '--'
+                    : p.atr_percent.toFixed(4) + '%';
+
             const result = await fetch(
                 `/api/history/${coin.symbol}?period=${selectedPeriod}`
             );
@@ -712,6 +918,7 @@ async function update() {
                 chartData.points
             );
         }
+
     } catch (error) {
         document.getElementById('status').textContent = 'API unavailable';
     }
