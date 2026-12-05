@@ -1,4 +1,3 @@
-
 import asyncio
 import json
 import logging
@@ -357,10 +356,25 @@ def calculate_market_signal(
     else:
         label = "Нейтральный сигнал"
 
+    strength_percent = round(abs(score) / available * 100) if available >= 3 else None
+
+    if strength_percent is None:
+        strength_label = "Недостаточно данных"
+    elif strength_percent < 25:
+        strength_label = "Слабая согласованность"
+    elif strength_percent < 50:
+        strength_label = "Умеренная согласованность"
+    elif strength_percent < 75:
+        strength_label = "Заметная согласованность"
+    else:
+        strength_label = "Высокая согласованность"
+
     return {
         "signal": label,
         "signal_score": score,
         "signal_reasons": reasons,
+        "signal_strength_percent": strength_percent,
+        "signal_strength_label": strength_label,
     }
 
 
@@ -986,6 +1000,8 @@ coinsContainer.innerHTML = SYMBOLS.map(coin => `
             <div><strong>Автоматический сигнал</strong></div>
             <div>Оценка: <strong id="${coin.id}signalLabel">--</strong></div>
             <div>Баллы: <strong id="${coin.id}signalScore">--</strong></div>
+            <div>Согласованность индикаторов: <strong id="${coin.id}signalStrength">--</strong></div>
+            <div class="muted" id="${coin.id}signalStrengthLabel">--</div>
             <div class="muted" id="${coin.id}signalReasons">--</div>
 
             <hr>
@@ -1177,6 +1193,14 @@ async function update() {
 
             document.getElementById(coin.id + 'signalScore').textContent =
                 p.signal_score;
+
+            document.getElementById(coin.id + 'signalStrength').textContent =
+                p.signal_strength_percent === null || p.signal_strength_percent === undefined
+                    ? '--'
+                    : p.signal_strength_percent + '%';
+
+            document.getElementById(coin.id + 'signalStrengthLabel').textContent =
+                p.signal_strength_label || '--';
 
             document.getElementById(coin.id + 'signalReasons').textContent =
                 p.signal_reasons && p.signal_reasons.length
