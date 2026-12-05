@@ -18,18 +18,17 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("crypto-watcher")
 
 SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT"]
-STREAMS = "/".join(symbol.lower() + "@ticker" for symbol in SYMBOLS)
+STREAMS = "/".join(s.lower() + "@ticker" for s in SYMBOLS)
 URL = "wss://stream.binance.com:9443/stream?streams=" + STREAMS
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 
 prices = {
-    symbol: {"price": None, "change_24h_pct": None, "updated_at": None}
-    for symbol in SYMBOLS
+    s: {"price": None, "change_24h_pct": None, "updated_at": None}
+    for s in SYMBOLS
 }
-
-history = {symbol: deque(maxlen=43200) for symbol in SYMBOLS}
-last_saved = {symbol: 0 for symbol in SYMBOLS}
+history = {s: deque(maxlen=43200) for s in SYMBOLS}
+last_saved = {s: 0 for s in SYMBOLS}
 
 status = {
     "connected": False,
@@ -48,26 +47,38 @@ def calculate_rsi(points, period=14):
         return None
 
     values = [float(p["price"]) for p in points]
-    changes = [
-        values[i] - values[i - 1]
-        for i in range(1, len(values))
-    ]
+    changes = [values[i] - values[i - 1] for i in range(1, len(values))]
 
-    gains = [max(change, 0) for change in changes]
-    losses = [max(-change, 0) for change in changes]
+    gains = [max(x, 0) for x in changes]
+    losses = [max(-x, 0) for x in changes]
 
-    avg_gain = sum(gains[-period:]) / period
-    avg_loss = sum(losses[-period:]) / period
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
 
-    for i in range(len(changes) - period):
-        avg_gain = (avg_gain * (period - 1) + gains[period + i]) / period
-        avg_loss = (avg_loss * (period - 1) + losses[period + i]) / period
+    for i in range(period, len(changes)):
+        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
 
     if avg_loss == 0:
         return 100.0 if avg_gain > 0 else 50.0
 
     rs = avg_gain / avg_loss
     return round(100 - (100 / (1 + rs)), 2)
+
+
+def calculate_ema(points, period):
+    if len(points) < period:
+        return None
+
+    values = [float(p["price"]) for p in points]
+    multiplier = 2 / (period + 1)
+
+    ema = sum(values[:period]) / period
+
+    for price in values[period:]:
+        ema = (price - ema) * multiplier + ema
+
+    return round(ema, 8)
 
 
 def rsi_label(value):
@@ -78,6 +89,16 @@ def rsi_label(value):
     if value > 70:
         return "Выше 70 — высокая зона"
     return "Средняя зона"
+
+
+def ema_trend(ema20, ema50):
+    if ema20 is None or ema50 is None:
+        return "Недостаточно данных"
+    if ema20 > ema50:
+        return "EMA 20 выше EMA 50"
+    if ema20 < ema50:
+        return "EMA 20 ниже EMA 50"
+    return "EMA 20 равна EMA 50"
 
 
 async def save_price(symbol, timestamp, price):
@@ -252,10 +273,17 @@ async def get_prices():
 
     for symbol in SYMBOLS:
         points = list(history[symbol])
+        rsi = calculate_rsi(points)
+        ema20 = calculate_ema(points, 20)
+        ema50 = calculate_ema(points, 50)
+
         result[symbol] = {
             **prices[symbol],
-            "rsi": calculate_rsi(points),
-            "rsi_label": rsi_label(calculate_rsi(points)),
+            "rsi": rsi,
+            "rsi_label": rsi_label(rsi),
+            "ema20": ema20,
+            "ema50": ema50,
+            "ema_trend": ema_trend(ema20, ema50),
         }
 
     return JSONResponse({
@@ -285,15 +313,11 @@ async def get_history(symbol: str, period: str = "24h"):
     cutoff = datetime.now(timezone.utc).timestamp() - periods[period]
 
     points = [
-        point for point in history[symbol]
-        if datetime.fromisoformat(point["time"]).timestamp() >= cutoff
+        p for p in history[symbol]
+        if datetime.fromisoformat(p["time"]).timestamp() >= cutoff
     ]
 
-    return {
-        "symbol": symbol,
-        "period": period,
-        "points": points,
-    }
+    return {"symbol": symbol, "period": period, "points": points}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -332,9 +356,12 @@ canvas {
     color: #9eacbd;
     font-size: 13px;
 }
-.rsi {
-    font-size: 18px;
+.indicators {
+    background: #243446;
+    border-radius: 8px;
+    padding: 12px;
     margin: 12px 0;
+    line-height: 1.8;
 }
 button {
     background: #26394d;
@@ -375,17 +402,24 @@ coinsContainer.innerHTML = SYMBOLS.map(coin => `
         <h2>${coin.name}</h2>
         <div id="${coin.id}" class="price">Loading...</div>
         <p id="${coin.id}p"></p>
-        <div class="rsi">
-            RSI (14): <strong id="${coin.id}rsi">--</strong>
-            <div class="muted" id="${coin.id}rsiLabel">Waiting for data...</div>
+
+        <div class="indicators">
+            <div>RSI (14): <strong id="${coin.id}rsi">--</strong></div>
+            <div class="muted" id="${coin.id}rsiLabel">Waiting...</div>
+            <div>EMA 20: <strong id="${coin.id}ema20">--</strong></div>
+            <div>EMA 50: <strong id="${coin.id}ema50">--</strong></div>
+            <div class="muted" id="${coin.id}trend">Waiting...</div>
         </div>
+
         <h3>${coin.name} Price History</h3>
+
         <div>
             <button onclick="setPeriod('1h')">1 час</button>
             <button onclick="setPeriod('24h')">24 часа</button>
             <button onclick="setPeriod('7d')">7 дней</button>
             <button onclick="setPeriod('30d')">30 дней</button>
         </div>
+
         <canvas id="${coin.id}Chart"></canvas>
         <p class="muted" id="${coin.id}Info">Loading history...</p>
     </div>
@@ -503,6 +537,15 @@ async function update() {
 
             document.getElementById(coin.id + 'rsiLabel').textContent =
                 p.rsi_label;
+
+            document.getElementById(coin.id + 'ema20').textContent =
+                p.ema20 === null ? '--' : p.ema20.toLocaleString('en-US');
+
+            document.getElementById(coin.id + 'ema50').textContent =
+                p.ema50 === null ? '--' : p.ema50.toLocaleString('en-US');
+
+            document.getElementById(coin.id + 'trend').textContent =
+                p.ema_trend;
 
             const result = await fetch(
                 `/api/history/${coin.symbol}?period=${selectedPeriod}`
