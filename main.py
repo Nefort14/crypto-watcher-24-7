@@ -2,18 +2,23 @@
 import asyncio
 import json
 import logging
+import os
+import time
 from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
+import psycopg
 import websockets
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, JSONResponse
+from psycopg.rows import dict_row
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("crypto-watcher")
 
 URL = "wss://stream.binance.com:9443/stream?streams=btcusdt@ticker/ethusdt@ticker"
+DATABASE_URL = os.getenv("DATABASE_URL")
 
 prices = {
     "BTCUSDT": {"price": None, "change_24h_pct": None, "updated_at": None},
@@ -25,12 +30,71 @@ history = {
     "ETHUSDT": deque(maxlen=3600),
 }
 
-status = {"connected": False, "last_error": None}
+last_saved = {"BTCUSDT": 0, "ETHUSDT": 0}
+status = {
+    "connected": False,
+    "last_error": None,
+    "db_connected": False,
+    "db_error": None,
+}
+
 stop = asyncio.Event()
+db_conn = None
+db_lock = asyncio.Lock()
+
+
+async def save_price(symbol, timestamp, price):
+    async with db_lock:
+        await db_conn.execute(
+            """
+            INSERT INTO price_history (symbol, recorded_at, price)
+            VALUES (%s, %s, %s)
+            """,
+            (symbol, timestamp, price),
+        )
+
+        await db_conn.execute(
+            """
+            DELETE FROM price_history
+            WHERE symbol = %s
+            AND id NOT IN (
+                SELECT id FROM price_history
+                WHERE symbol = %s
+                ORDER BY recorded_at DESC
+                LIMIT 3600
+            )
+            """,
+            (symbol, symbol),
+        )
+
+
+async def load_history():
+    async with db_lock:
+        for symbol in history:
+            cursor = await db_conn.execute(
+                """
+                SELECT recorded_at, price
+                FROM price_history
+                WHERE symbol = %s
+                ORDER BY recorded_at DESC
+                LIMIT 3600
+                """,
+                (symbol,),
+            )
+            rows = await cursor.fetchall()
+
+            history[symbol].clear()
+
+            for row in reversed(rows):
+                history[symbol].append({
+                    "time": row["recorded_at"].isoformat(),
+                    "price": float(row["price"]),
+                })
 
 
 async def monitor():
     delay = 2
+
     while not stop.is_set():
         try:
             async with websockets.connect(
@@ -44,20 +108,36 @@ async def monitor():
                     data = json.loads(raw)["data"]
                     symbol = data["s"]
 
-                    if symbol in prices:
-                        price = float(data["c"])
-                        updated = datetime.now(timezone.utc).isoformat()
+                    if symbol not in prices:
+                        continue
 
-                        prices[symbol] = {
-                            "price": price,
-                            "change_24h_pct": float(data["P"]),
-                            "updated_at": updated,
-                        }
+                    price = float(data["c"])
+                    now = datetime.now(timezone.utc)
+                    updated = now.isoformat()
 
-                        history[symbol].append({
-                            "time": updated,
-                            "price": price,
-                        })
+                    prices[symbol] = {
+                        "price": price,
+                        "change_24h_pct": float(data["P"]),
+                        "updated_at": updated,
+                    }
+
+                    current_time = time.monotonic()
+
+                    if current_time - last_saved[symbol] >= 5:
+                        try:
+                            await save_price(symbol, now, price)
+
+                            history[symbol].append({
+                                "time": updated,
+                                "price": price,
+                            })
+
+                            last_saved[symbol] = current_time
+                            status["db_error"] = None
+
+                        except Exception as error:
+                            status["db_error"] = str(error)[:200]
+                            log.warning("Database error: %s", error)
 
         except asyncio.CancelledError:
             raise
@@ -73,15 +153,54 @@ async def monitor():
 
 @asynccontextmanager
 async def lifespan(app):
+    global db_conn
+
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL is not configured in Render")
+
+    db_conn = await psycopg.AsyncConnection.connect(
+        DATABASE_URL,
+        autocommit=True,
+        row_factory=dict_row,
+    )
+
+    async with db_conn.cursor() as cursor:
+        await cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS price_history (
+                id BIGSERIAL PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                recorded_at TIMESTAMPTZ NOT NULL,
+                price DOUBLE PRECISION NOT NULL
+            )
+            """
+        )
+
+        await cursor.execute(
+            """
+            CREATE INDEX IF NOT EXISTS price_history_symbol_time
+            ON price_history (symbol, recorded_at DESC)
+            """
+        )
+
+    status["db_connected"] = True
+    await load_history()
+
     stop.clear()
     task = asyncio.create_task(monitor())
+
     yield
+
     stop.set()
     task.cancel()
+
     try:
         await task
     except asyncio.CancelledError:
         pass
+
+    await db_conn.close()
+    status["db_connected"] = False
 
 
 app = FastAPI(lifespan=lifespan)
@@ -97,20 +216,21 @@ async def get_prices():
     return JSONResponse({
         "prices": prices,
         "stream": status,
-        "source": "Binance public market data"
+        "source": "Binance public market data",
     })
 
 
 @app.get("/api/history/{symbol}")
 async def get_history(symbol: str):
     symbol = symbol.upper()
+
     if symbol not in history:
         return JSONResponse({"error": "Unknown symbol"}, status_code=404)
 
     return {
         "symbol": symbol,
         "points": list(history[symbol]),
-        "note": "History resets when the service restarts."
+        "note": "History is saved in Neon PostgreSQL.",
     }
 
 
@@ -146,7 +266,7 @@ async def home():
       <p id="btcp"></p>
       <h3>BTC Price History</h3>
       <canvas id="btcChart"></canvas>
-      <p class="muted" id="btcInfo">Collecting history...</p>
+      <p class="muted" id="btcInfo">Loading history...</p>
     </div>
 
     <div class="card">
@@ -155,7 +275,7 @@ async def home():
       <p id="ethp"></p>
       <h3>ETH Price History</h3>
       <canvas id="ethChart"></canvas>
-      <p class="muted" id="ethInfo">Collecting history...</p>
+      <p class="muted" id="ethInfo">Loading history...</p>
     </div>
 
     <p class="muted">Public market data. No trading.</p>
@@ -222,7 +342,9 @@ async def home():
         const data = await response.json();
 
         document.getElementById('status').textContent =
-          data.stream.connected ? 'Connected to Binance' : 'Reconnecting';
+          data.stream.connected
+            ? (data.stream.db_connected ? 'Connected to Binance | Neon saved' : 'Connected to Binance')
+            : 'Reconnecting';
 
         for (const [symbol, id] of [
           ['BTCUSDT', 'btc'], ['ETHUSDT', 'eth']
