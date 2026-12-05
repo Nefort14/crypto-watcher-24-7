@@ -26,8 +26,8 @@ prices = {
 }
 
 history = {
-    "BTCUSDT": deque(maxlen=3600),
-    "ETHUSDT": deque(maxlen=3600),
+    "BTCUSDT": deque(maxlen=43200),
+    "ETHUSDT": deque(maxlen=43200),
 }
 
 last_saved = {"BTCUSDT": 0, "ETHUSDT": 0}
@@ -61,7 +61,7 @@ async def save_price(symbol, timestamp, price):
                 SELECT id FROM price_history
                 WHERE symbol = %s
                 ORDER BY recorded_at DESC
-                LIMIT 3600
+                LIMIT 43200
             )
             """,
             (symbol, symbol),
@@ -77,7 +77,7 @@ async def load_history():
                 FROM price_history
                 WHERE symbol = %s
                 ORDER BY recorded_at DESC
-                LIMIT 3600
+                LIMIT 43200
                 """,
                 (symbol,),
             )
@@ -123,7 +123,7 @@ async def monitor():
 
                     current_time = time.monotonic()
 
-                    if current_time - last_saved[symbol] >= 5:
+                    if current_time - last_saved[symbol] >= 60:
                         try:
                             await save_price(symbol, now, price)
 
