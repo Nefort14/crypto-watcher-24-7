@@ -81,6 +81,62 @@ def calculate_ema(points, period):
     return round(ema, 8)
 
 
+def calculate_ema_series(values, period):
+    if len(values) < period:
+        return []
+
+    multiplier = 2 / (period + 1)
+    ema = sum(values[:period]) / period
+    result = [None] * (period - 1) + [ema]
+
+    for value in values[period:]:
+        ema = (value - ema) * multiplier + ema
+        result.append(ema)
+
+    return result
+
+
+def calculate_macd(points):
+    values = [float(p["price"]) for p in points]
+
+    if len(values) < 34:
+        return {
+            "macd_line": None,
+            "signal_line": None,
+            "macd_histogram": None,
+            "macd_status": "Недостаточно данных (нужно минимум 34 точки)",
+        }
+
+    ema12 = calculate_ema_series(values, 12)
+    ema26 = calculate_ema_series(values, 26)
+
+    macd_values = [
+        ema12[i] - ema26[i]
+        for i in range(len(values))
+        if ema12[i] is not None and ema26[i] is not None
+    ]
+
+    signal_values = calculate_ema_series(macd_values, 9)
+
+    macd_line = macd_values[-1]
+    signal_line = signal_values[-1]
+    histogram = macd_line - signal_line
+
+    if histogram > 0:
+        label = "MACD выше Signal"
+    elif histogram < 0:
+        label = "MACD ниже Signal"
+    else:
+        label = "MACD равен Signal"
+
+    return {
+        "macd_line": round(macd_line, 8),
+        "signal_line": round(signal_line, 8),
+        "macd_histogram": round(histogram, 8),
+        "macd_status": label,
+    }
+
+
 def rsi_label(value):
     if value is None:
         return "Недостаточно данных"
@@ -276,6 +332,7 @@ async def get_prices():
         rsi = calculate_rsi(points)
         ema20 = calculate_ema(points, 20)
         ema50 = calculate_ema(points, 50)
+        macd = calculate_macd(points)
 
         result[symbol] = {
             **prices[symbol],
@@ -284,6 +341,7 @@ async def get_prices():
             "ema20": ema20,
             "ema50": ema50,
             "ema_trend": ema_trend(ema20, ema50),
+            **macd,
         }
 
     return JSONResponse({
@@ -406,9 +464,18 @@ coinsContainer.innerHTML = SYMBOLS.map(coin => `
         <div class="indicators">
             <div>RSI (14): <strong id="${coin.id}rsi">--</strong></div>
             <div class="muted" id="${coin.id}rsiLabel">Waiting...</div>
+
             <div>EMA 20: <strong id="${coin.id}ema20">--</strong></div>
             <div>EMA 50: <strong id="${coin.id}ema50">--</strong></div>
             <div class="muted" id="${coin.id}trend">Waiting...</div>
+
+            <hr>
+
+            <div><strong>MACD (12, 26, 9)</strong></div>
+            <div>MACD Line: <strong id="${coin.id}macd">--</strong></div>
+            <div>Signal Line: <strong id="${coin.id}signal">--</strong></div>
+            <div>Histogram: <strong id="${coin.id}histogram">--</strong></div>
+            <div class="muted" id="${coin.id}macdStatus">Waiting...</div>
         </div>
 
         <h3>${coin.name} Price History</h3>
@@ -546,6 +613,20 @@ async function update() {
 
             document.getElementById(coin.id + 'trend').textContent =
                 p.ema_trend;
+
+            document.getElementById(coin.id + 'macd').textContent =
+                p.macd_line === null ? '--' : p.macd_line.toFixed(6);
+
+            document.getElementById(coin.id + 'signal').textContent =
+                p.signal_line === null ? '--' : p.signal_line.toFixed(6);
+
+            document.getElementById(coin.id + 'histogram').textContent =
+                p.macd_histogram === null
+                    ? '--'
+                    : p.macd_histogram.toFixed(6);
+
+            document.getElementById(coin.id + 'macdStatus').textContent =
+                p.macd_status;
 
             const result = await fetch(
                 `/api/history/${coin.symbol}?period=${selectedPeriod}`
