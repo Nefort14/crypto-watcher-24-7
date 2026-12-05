@@ -213,12 +213,9 @@ def calculate_bollinger(points, period=20, deviations=2):
     }
 
 
-def calculate_atr(candles, period=14):
+def calculate_atr_series(candles, period=14):
     if len(candles) < period + 1:
-        return {
-            "atr": None,
-            "atr_percent": None,
-        }
+        return []
 
     true_ranges = []
 
@@ -227,25 +224,32 @@ def calculate_atr(candles, period=14):
         low = float(candles[i]["low"])
         previous_close = float(candles[i - 1]["close"])
 
-        true_range = max(
+        true_ranges.append(max(
             high - low,
             abs(high - previous_close),
             abs(low - previous_close),
-        )
+        ))
 
-        true_ranges.append(true_range)
+    atr = sum(true_ranges[:period]) / period
+    values = [atr]
 
-    if len(true_ranges) < period:
+    for true_range in true_ranges[period:]:
+        atr = ((atr * (period - 1)) + true_range) / period
+        values.append(atr)
+
+    return values
+
+
+def calculate_atr(candles, period=14):
+    atr_values = calculate_atr_series(candles, period)
+
+    if not atr_values:
         return {
             "atr": None,
             "atr_percent": None,
         }
 
-    atr = sum(true_ranges[:period]) / period
-
-    for true_range in true_ranges[period:]:
-        atr = ((atr * (period - 1)) + true_range) / period
-
+    atr = atr_values[-1]
     current_close = float(candles[-1]["close"])
 
     atr_percent = (
@@ -257,6 +261,42 @@ def calculate_atr(candles, period=14):
         "atr": round(atr, 8),
         "atr_percent": round(atr_percent, 4) if atr_percent is not None else None,
     }
+
+
+def classify_market_state(ema20, ema50, macd_histogram):
+    if ema20 is None or ema50 is None or macd_histogram is None:
+        return "Недостаточно данных"
+
+    if ema20 > ema50 and macd_histogram > 0:
+        return "Восходящий тренд"
+
+    if ema20 < ema50 and macd_histogram < 0:
+        return "Нисходящий тренд"
+
+    return "Смешанное движение"
+
+
+def classify_volatility(candles, period=14):
+    atr_values = calculate_atr_series(candles, period)
+
+    if len(atr_values) < 21:
+        return "Нужно больше истории для оценки волатильности"
+
+    baseline = sum(atr_values[-21:-1]) / 20
+    current = atr_values[-1]
+
+    if baseline <= 0:
+        return "Недостаточно данных"
+
+    ratio = current / baseline
+
+    if ratio >= 1.5:
+        return "Повышенная волатильность"
+
+    if ratio <= 0.67:
+        return "Пониженная волатильность"
+
+    return "Обычная волатильность"
 
 
 async def save_candle(symbol, candle):
@@ -381,7 +421,6 @@ async def monitor():
                     if symbol not in prices:
                         continue
 
-                    # Обработка закрытых минутных свечей
                     if data.get("e") == "kline":
                         kline = data["k"]
 
@@ -416,7 +455,6 @@ async def monitor():
 
                         continue
 
-                    # Обработка текущей цены
                     price = float(data["c"])
                     now = datetime.now(timezone.utc)
                     updated = now.isoformat()
@@ -493,7 +531,6 @@ async def lifespan(app):
             """
         )
 
-        # Отдельная таблица для минутных свечей ATR
         await cursor.execute(
             """
             CREATE TABLE IF NOT EXISTS candle_history (
@@ -559,6 +596,14 @@ async def get_prices():
         bollinger = calculate_bollinger(points)
         atr = calculate_atr(candles)
 
+        market_state = classify_market_state(
+            ema20,
+            ema50,
+            macd.get("macd_histogram")
+        )
+
+        volatility_state = classify_volatility(candles)
+
         result[symbol] = {
             **prices[symbol],
             "rsi": rsi,
@@ -569,6 +614,8 @@ async def get_prices():
             **macd,
             **bollinger,
             **atr,
+            "market_state": market_state,
+            "volatility_state": volatility_state,
         }
 
     return JSONResponse({
@@ -731,6 +778,12 @@ coinsContainer.innerHTML = SYMBOLS.map(coin => `
             <div><strong>ATR (14)</strong></div>
             <div>ATR: <strong id="${coin.id}atr">--</strong></div>
             <div>ATR %: <strong id="${coin.id}atrPercent">--</strong></div>
+
+            <hr>
+
+            <div><strong>Market State</strong></div>
+            <div>Состояние рынка: <strong id="${coin.id}marketState">--</strong></div>
+            <div>Волатильность: <strong id="${coin.id}volatilityState">--</strong></div>
         </div>
 
         <h3>${coin.name} Price History</h3>
@@ -905,6 +958,12 @@ async function update() {
                 p.atr_percent === null
                     ? '--'
                     : p.atr_percent.toFixed(4) + '%';
+
+            document.getElementById(coin.id + 'marketState').textContent =
+                p.market_state;
+
+            document.getElementById(coin.id + 'volatilityState').textContent =
+                p.volatility_state;
 
             const result = await fetch(
                 `/api/history/${coin.symbol}?period=${selectedPeriod}`
