@@ -299,6 +299,70 @@ def classify_volatility(candles, period=14):
     return "Обычная волатильность"
 
 
+def calculate_market_signal(
+    price,
+    rsi,
+    ema20,
+    ema50,
+    macd_histogram,
+    bb_middle
+):
+    score = 0
+    reasons = []
+    available = 0
+
+    if ema20 is not None and ema50 is not None:
+        available += 1
+        if ema20 > ema50:
+            score += 1
+            reasons.append("EMA указывает вверх")
+        elif ema20 < ema50:
+            score -= 1
+            reasons.append("EMA указывает вниз")
+
+    if macd_histogram is not None:
+        available += 1
+        if macd_histogram > 0:
+            score += 1
+            reasons.append("MACD положительный")
+        elif macd_histogram < 0:
+            score -= 1
+            reasons.append("MACD отрицательный")
+
+    if rsi is not None:
+        available += 1
+        if rsi > 55:
+            score += 1
+            reasons.append("RSI показывает силу")
+        elif rsi < 45:
+            score -= 1
+            reasons.append("RSI показывает слабость")
+
+    if price is not None and bb_middle is not None:
+        available += 1
+        if price > bb_middle:
+            score += 1
+            reasons.append("Цена выше средней полосы")
+        elif price < bb_middle:
+            score -= 1
+            reasons.append("Цена ниже средней полосы")
+
+    if available < 3:
+        label = "Недостаточно данных"
+    elif score >= 2:
+        label = "Бычий сигнал"
+    elif score <= -2:
+        label = "Медвежий сигнал"
+    else:
+        label = "Нейтральный сигнал"
+
+    return {
+        "signal": label,
+        "signal_score": score,
+        "signal_reasons": reasons,
+    }
+
+
 async def save_candle(symbol, candle):
     async with db_lock:
         await db_conn.execute(
@@ -604,6 +668,15 @@ async def get_prices():
 
         volatility_state = classify_volatility(candles)
 
+        market_signal = calculate_market_signal(
+            prices[symbol]["price"],
+            rsi,
+            ema20,
+            ema50,
+            macd.get("macd_histogram"),
+            bollinger.get("bb_middle"),
+        )
+
         result[symbol] = {
             **prices[symbol],
             "rsi": rsi,
@@ -616,6 +689,7 @@ async def get_prices():
             **atr,
             "market_state": market_state,
             "volatility_state": volatility_state,
+            **market_signal,
         }
 
     return JSONResponse({
@@ -784,6 +858,13 @@ coinsContainer.innerHTML = SYMBOLS.map(coin => `
             <div><strong>Market State</strong></div>
             <div>Состояние рынка: <strong id="${coin.id}marketState">--</strong></div>
             <div>Волатильность: <strong id="${coin.id}volatilityState">--</strong></div>
+
+            <hr>
+
+            <div><strong>Автоматический сигнал</strong></div>
+            <div>Оценка: <strong id="${coin.id}signalLabel">--</strong></div>
+            <div>Баллы: <strong id="${coin.id}signalScore">--</strong></div>
+            <div class="muted" id="${coin.id}signalReasons">--</div>
         </div>
 
         <h3>${coin.name} Price History</h3>
@@ -964,6 +1045,17 @@ async function update() {
 
             document.getElementById(coin.id + 'volatilityState').textContent =
                 p.volatility_state;
+
+            document.getElementById(coin.id + 'signalLabel').textContent =
+                p.signal;
+
+            document.getElementById(coin.id + 'signalScore').textContent =
+                p.signal_score;
+
+            document.getElementById(coin.id + 'signalReasons').textContent =
+                p.signal_reasons && p.signal_reasons.length
+                    ? p.signal_reasons.join(' | ')
+                    : 'Нет выраженного направления';
 
             const result = await fetch(
                 `/api/history/${coin.symbol}?period=${selectedPeriod}`
