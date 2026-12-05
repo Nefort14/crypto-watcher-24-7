@@ -40,6 +40,7 @@ prices = {
 history = {s: deque(maxlen=43200) for s in SYMBOLS}
 candle_history = {s: deque(maxlen=43200) for s in SYMBOLS}
 last_saved = {s: 0 for s in SYMBOLS}
+last_signal_saved = {s: 0 for s in SYMBOLS}
 
 status = {
     "connected": False,
@@ -388,6 +389,24 @@ async def save_candle(symbol, candle):
         )
 
 
+async def save_market_signal(symbol, timestamp, signal):
+    async with db_lock:
+        await db_conn.execute(
+            """
+            INSERT INTO signal_history
+                (symbol, recorded_at, signal, score, reasons)
+            VALUES (%s, %s, %s, %s, %s::jsonb)
+            """,
+            (
+                symbol,
+                timestamp,
+                signal["signal"],
+                signal["signal_score"],
+                json.dumps(signal["signal_reasons"], ensure_ascii=False),
+            ),
+        )
+
+
 async def save_price(symbol, timestamp, price):
     async with db_lock:
         await db_conn.execute(
@@ -541,6 +560,32 @@ async def monitor():
                             })
 
                             last_saved[symbol] = current_time
+
+                            if current_time - last_signal_saved[symbol] >= 300:
+                                points = list(history[symbol])
+                                rsi_value = calculate_rsi(points)
+                                ema20_value = calculate_ema(points, 20)
+                                ema50_value = calculate_ema(points, 50)
+                                macd_value = calculate_macd(points)
+                                bb_value = calculate_bollinger(points)
+
+                                signal_value = calculate_market_signal(
+                                    price,
+                                    rsi_value,
+                                    ema20_value,
+                                    ema50_value,
+                                    macd_value.get("macd_histogram"),
+                                    bb_value.get("bb_middle"),
+                                )
+
+                                await save_market_signal(
+                                    symbol,
+                                    now,
+                                    signal_value
+                                )
+
+                                last_signal_saved[symbol] = current_time
+
                             status["db_error"] = None
 
                         except Exception as error:
@@ -612,6 +657,26 @@ async def lifespan(app):
             """
             CREATE INDEX IF NOT EXISTS candle_history_symbol_time
             ON candle_history (symbol, open_time DESC)
+            """
+        )
+
+        await cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS signal_history (
+                id BIGSERIAL PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                recorded_at TIMESTAMPTZ NOT NULL,
+                signal TEXT NOT NULL,
+                score INTEGER NOT NULL,
+                reasons JSONB NOT NULL
+            )
+            """
+        )
+
+        await cursor.execute(
+            """
+            CREATE INDEX IF NOT EXISTS signal_history_symbol_time
+            ON signal_history (symbol, recorded_at DESC)
             """
         )
 
@@ -736,6 +801,63 @@ async def get_history(symbol: str, period: str = "24h"):
         "symbol": symbol,
         "period": period,
         "points": points
+    }
+
+
+@app.get("/api/signals/{symbol}")
+async def get_signals(symbol: str, period: str = "24h"):
+    symbol = symbol.upper()
+
+    if symbol not in SYMBOLS:
+        return JSONResponse(
+            {"error": "Unknown symbol"},
+            status_code=404
+        )
+
+    periods = {
+        "1h": 3600,
+        "24h": 86400,
+        "7d": 604800,
+        "30d": 2592000,
+    }
+
+    if period not in periods:
+        return JSONResponse(
+            {"error": "Invalid period"},
+            status_code=400
+        )
+
+    cutoff = datetime.fromtimestamp(
+        datetime.now(timezone.utc).timestamp() - periods[period],
+        tz=timezone.utc
+    )
+
+    async with db_lock:
+        cursor = await db_conn.execute(
+            """
+            SELECT recorded_at, signal, score, reasons
+            FROM signal_history
+            WHERE symbol = %s AND recorded_at >= %s
+            ORDER BY recorded_at DESC
+            LIMIT 100
+            """,
+            (symbol, cutoff),
+        )
+
+        rows = await cursor.fetchall()
+
+    return {
+        "symbol": symbol,
+        "period": period,
+        "signals": [
+            {
+                "time": row["recorded_at"].isoformat(),
+                "signal": row["signal"],
+                "score": row["score"],
+                "reasons": row["reasons"],
+            }
+            for row in rows
+        ],
     }
 
 
@@ -865,6 +987,10 @@ coinsContainer.innerHTML = SYMBOLS.map(coin => `
             <div>Оценка: <strong id="${coin.id}signalLabel">--</strong></div>
             <div>Баллы: <strong id="${coin.id}signalScore">--</strong></div>
             <div class="muted" id="${coin.id}signalReasons">--</div>
+
+            <hr>
+            <div><strong>История сигналов</strong></div>
+            <div class="muted" id="${coin.id}signalHistory">Пока нет сохранённых сигналов</div>
         </div>
 
         <h3>${coin.name} Price History</h3>
@@ -1068,6 +1194,36 @@ async function update() {
                 coin.id + 'Info',
                 chartData.points
             );
+
+            const signalResponse = await fetch(
+                `/api/signals/${coin.symbol}?period=${selectedPeriod}`
+            );
+
+            const signalData = await signalResponse.json();
+
+            const signalHistoryElement = document.getElementById(
+                coin.id + 'signalHistory'
+            );
+
+            if (signalData.signals && signalData.signals.length) {
+                signalHistoryElement.innerHTML = signalData.signals
+                    .slice(0, 10)
+                    .map(item => {
+                        const time = new Date(item.time).toLocaleString();
+                        const reasons = Array.isArray(item.reasons)
+                            ? item.reasons.join(' | ')
+                            : '';
+
+                        return `<div style="padding:6px 0;border-bottom:1px solid #354657">
+                            <strong>${time}</strong><br>
+                            ${item.signal} (${item.score > 0 ? '+' : ''}${item.score})<br>
+                            <span class="muted">${reasons}</span>
+                        </div>`;
+                    }).join('');
+            } else {
+                signalHistoryElement.textContent =
+                    'Пока нет сохранённых сигналов. Первый появится примерно через 5 минут после запуска.';
+            }
         }
 
     } catch (error) {
