@@ -554,7 +554,7 @@ async def monitor():
 
                     price = float(data["c"])
                     now = datetime.now(timezone.utc)
-                    updated = now.isoformat()
+                                        updated = now.isoformat()
 
                     prices[symbol] = {
                         "price": price,
@@ -875,7 +875,117 @@ async def get_signals(symbol: str, period: str = "24h"):
     }
 
 
-@app.get("/", response_class=HTMLResponse)
+backtest_cache = {}
+
+
+@app.get("/api/backtest/{symbol}")
+async def get_backtest(symbol: str, period: str = "24h"):
+    symbol = symbol.upper()
+    if symbol not in SYMBOLS:
+        return JSONResponse({"error": "Unknown symbol"}, status_code=404)
+    periods = {"1h": 3600, "24h": 86400, "7d": 604800, "30d": 2592000}
+    if period not in periods:
+        return JSONResponse({"error": "Invalid period"}, status_code=400)
+    cache_key = (symbol, period)
+    cached = backtest_cache.get(cache_key)
+    now_ts = datetime.now(timezone.utc).timestamp()
+    if cached and now_ts - cached["cached_at"] < 60:
+        return cached["data"]
+    cutoff = datetime.fromtimestamp(now_ts - periods[period], tz=timezone.utc)
+    warmup_start = datetime.fromtimestamp(
+        now_ts - periods[period] - 300 * 60, tz=timezone.utc
+    )
+    async with db_lock:
+        cursor = await db_conn.execute(
+            """
+            SELECT open_time, close
+            FROM candle_history
+            WHERE symbol = %s AND open_time >= %s
+            ORDER BY open_time ASC
+            """,
+            (symbol, warmup_start),
+        )
+        rows = await cursor.fetchall()
+    candles = [
+        {"time": row["open_time"], "price": float(row["close"])}
+        for row in rows
+    ]
+    result = {
+        "symbol": symbol, "period": period, "horizon_minutes": 60,
+        "tested_signals": 0, "bullish_signals": 0, "bearish_signals": 0,
+        "neutral_signals": 0, "correct_signals": 0,
+        "accuracy_percent": None,
+        "average_directional_move_percent": None,
+        "message": None,
+        "note": (
+            "Историческая проверка, не прогноз. "
+            "Не учитывает комиссии, проскальзывание и исполнение."
+        ),
+    }
+    if len(candles) < 361:
+        result["message"] = (
+            "Пока недостаточно свечей. Нужно накопить больше исторических данных."
+        )
+    else:
+        directional_results = []
+        correct = bullish = bearish = neutral = 0
+        stride = max(1, (len(candles) - 360) // 500)
+        for i in range(300, len(candles) - 60, stride):
+            signal_time = candles[i]["time"]
+            if signal_time < cutoff:
+                continue
+            future_time = candles[i + 60]["time"]
+            elapsed = (future_time - signal_time).total_seconds()
+            if abs(elapsed - 3600) > 120:
+                continue
+            history_points = candles[i - 299:i + 1]
+            current_price = candles[i]["price"]
+            future_price = candles[i + 60]["price"]
+            signal_data = calculate_market_signal(
+                current_price,
+                calculate_rsi(history_points),
+                calculate_ema(history_points, 20),
+                calculate_ema(history_points, 50),
+                calculate_macd(history_points).get("macd_histogram"),
+                calculate_bollinger(history_points).get("bb_middle"),
+            )
+            label = signal_data["signal"]
+            if label == "Бычий сигнал":
+                bullish += 1
+                directional_results.append(
+                    (future_price / current_price - 1) * 100
+                )
+                if future_price > current_price:
+                    correct += 1
+            elif label == "Медвежий сигнал":
+                bearish += 1
+                directional_results.append(
+                    (current_price / future_price - 1) * 100
+                )
+                if future_price < current_price:
+                    correct += 1
+            elif label == "Нейтральный сигнал":
+                neutral += 1
+        tested = bullish + bearish
+        result.update({
+            "tested_signals": tested,
+            "bullish_signals": bullish,
+            "bearish_signals": bearish,
+            "neutral_signals": neutral,
+            "correct_signals": correct,
+            "accuracy_percent": round(correct / tested * 100, 2) if tested else None,
+            "average_directional_move_percent": (
+                round(sum(directional_results) / len(directional_results), 4)
+                if directional_results else None
+            ),
+            "message": (
+                None if tested else
+                "За выбранный период пока нет завершённых сигналов для проверки на горизонте 1 часа."
+            ),
+        })
+    backtest_cache[cache_key] = {"cached_at": now_ts, "data": result}
+    return result
+    @app.get("/", response_class=HTMLResponse)
 async def home():
     return """
 <!DOCTYPE html>
@@ -1007,6 +1117,10 @@ coinsContainer.innerHTML = SYMBOLS.map(coin => `
             <hr>
             <div><strong>История сигналов</strong></div>
             <div class="muted" id="${coin.id}signalHistory">Пока нет сохранённых сигналов</div>
+
+            <hr>
+            <div><strong>Историческая проверка сигналов (1 час)</strong></div>
+            <div class="muted" id="${coin.id}backtest">Загрузка проверки...</div>
         </div>
 
         <h3>${coin.name} Price History</h3>
@@ -1102,6 +1216,50 @@ function drawChart(canvasId, infoId, points) {
 }
 
 
+
+const backtestCache = {};
+const backtestPending = {};
+
+async function loadBacktest(coin) {
+    const key = coin.symbol + ':' + selectedPeriod;
+    if (backtestCache[key] || backtestPending[key]) return;
+    backtestPending[key] = true;
+    try {
+        const response = await fetch(
+            '/api/backtest/' + coin.symbol + '?period=' + selectedPeriod
+        );
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'Ошибка проверки');
+        backtestCache[key] = data;
+        const target = document.getElementById(coin.id + 'backtest');
+        if (!target) return;
+        if (data.accuracy_percent === null) {
+            target.textContent = data.message || 'Недостаточно данных';
+            return;
+        }
+        const averageMove = data.average_directional_move_percent;
+        target.innerHTML =
+            '<div>Проверено направленных сигналов: <strong>' +
+            data.tested_signals + '</strong></div>' +
+            '<div>Точность направления: <strong>' +
+            data.accuracy_percent.toFixed(2) + '%</strong></div>' +
+            '<div>Верных сигналов: ' + data.correct_signals +
+            ' из ' + data.tested_signals + '</div>' +
+            '<div>Бычьих: ' + data.bullish_signals +
+            ' | Медвежьих: ' + data.bearish_signals +
+            ' | Нейтральных: ' + data.neutral_signals + '</div>' +
+            '<div>Среднее движение в сторону сигнала: ' +
+            (averageMove === null ? '--' : averageMove.toFixed(4) + '%') +
+            '</div><div class="muted">' + data.note + '</div>';
+    } catch (error) {
+        const target = document.getElementById(coin.id + 'backtest');
+        if (target) target.textContent = 'Ошибка: ' + error.message;
+    } finally {
+        delete backtestPending[key];
+    }
+}
+
+
 async function update() {
     try {
         const response = await fetch('/api/prices');
@@ -1115,6 +1273,7 @@ async function update() {
                 : 'Reconnecting';
 
         for (const coin of SYMBOLS) {
+            loadBacktest(coin);
             const p = data.prices[coin.symbol];
 
             document.getElementById(coin.id).textContent =
