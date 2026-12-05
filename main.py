@@ -221,18 +221,34 @@ async def get_prices():
 
 
 @app.get("/api/history/{symbol}")
-async def get_history(symbol: str):
+async def get_history(symbol: str, period: str = "24h"):
     symbol = symbol.upper()
 
     if symbol not in history:
         return JSONResponse({"error": "Unknown symbol"}, status_code=404)
 
-    return {
-        "symbol": symbol,
-        "points": list(history[symbol]),
-        "note": "History is saved in Neon PostgreSQL.",
+    periods = {
+        "1h": 3600,
+        "24h": 86400,
+        "7d": 604800,
+        "30d": 2592000,
     }
 
+    if period not in periods:
+        return JSONResponse({"error": "Invalid period"}, status_code=400)
+
+    cutoff = datetime.now(timezone.utc).timestamp() - periods[period]
+
+    points = [
+        point for point in history[symbol]
+        if datetime.fromisoformat(point["time"]).timestamp() >= cutoff
+    ]
+
+    return {
+        "symbol": symbol,
+        "period": period,
+        "points": points,
+    }
 
 @app.get("/", response_class=HTMLResponse)
 async def home():
